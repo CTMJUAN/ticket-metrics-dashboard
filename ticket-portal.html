@@ -960,7 +960,7 @@ function AdminModule(){
   const EXPORT_TICKETS = 'ticket-admin-tickets.csv';
   const EXPORT_LOG = 'ticket-admin-work-log.csv';
   const NAME_KEY = 'ticket-admin:name';
-  const BOM = '﻿';
+  const BOM = '\ufeff';
   const PAGE = 100;
   // A running ticket's tracker saves its account file every minute or two (and OneDrive can take a few
   // more to sync it); after this long with no save, the tracker is taken to be closed or asleep.
@@ -971,7 +971,6 @@ function AdminModule(){
   function normalizeAgentKey(id){   // must match the tracker exactly
     return (id || '').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'') || 'agent';
   }
-  function safeFilePart(s){ return String(s || '').trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40) || 'unknown'; }
   function fmtDur(ms){
     const t = Math.max(0, Math.floor((ms || 0) / 1000));
     return `${String(Math.floor(t / 3600)).padStart(2,'0')}:${String(Math.floor(t % 3600 / 60)).padStart(2,'0')}:${String(t % 60).padStart(2,'0')}`;
@@ -1052,7 +1051,8 @@ function AdminModule(){
   let activeTab = 'tickets';
   let sort = {key:'started', dir:-1};
   let page = 0;
-  let adminReady = false, adminVersion = 0;   // loaded for the current folder · bumped on every rebuild
+  let adminReady = false, adminVersion = 0;   // loaded for the current folder · bumped when the tickets change
+  let dataSig = '';
   function emptyCorrections(){ return {about:'Ticket tracker admin corrections. Agents’ own log files are never changed; these edits are applied on top. Written by ticket-admin.html.', format:1, tickets:{}, added:{}, audit:[]}; }
 
   // ---------- reading the folder ----------
@@ -1068,6 +1068,34 @@ function AdminModule(){
     loadingP = doLoadAll(opts || {}).finally(()=>{ loadingP = null; loadingDir = null; });
     return loadingP;
   }
+  // Parsed work logs by file name. A file is read again only when its size or date changes,
+  // so a refresh re-reads this month's logs and keeps the earlier months it already has.
+  const parsedLogs = new Map();   // name -> {key, rows}
+  let logsSig = '';
+  function parseLogFile(name, text){
+    const rows = parseCsv(text), out = [];
+    if(!rows.length) return out;
+    const h = rows[0].map(x => x.trim());
+    const col = n => h.indexOf(n);
+    const iTs = col('Timestamp'), iAg = col('Agent ID'), iEv = col('Event'), iId = col('Ticket ID'), iCu = col('Customer'),
+          iCo = col('Complaint'), iEl = col('Elapsed'), iCat = col('Category');
+    const iRt = col(COMPETENCY_LABEL) >= 0 ? col(COMPETENCY_LABEL) : col('Technician Competency');
+    if(iTs < 0 || iEv < 0) return out;
+    for(let r = 1; r < rows.length; r++){
+      const x = rows[r];
+      if(x.length < 3 || !x[iTs]) continue;
+      const tsMs = Date.parse(x[iTs]); if(isNaN(tsMs)) continue;
+      const agent = unText(x[iAg] || '');
+      out.push({
+        seq: 0, file: name, ts: x[iTs], tsMs, agent, agentKey: normalizeAgentKey(agent), event: x[iEv] || '',
+        ticketId: (x[iId] || '').trim(), customer: unText(x[iCu] || ''), complaint: unText(x[iCo] || ''),
+        elapsed: x[iEl] || '', elapsedMs: parseDur(x[iEl] || ''),
+        competency: iRt >= 0 && iRt < x.length ? x[iRt] : undefined,     // undefined = column didn't exist yet
+        category: iCat >= 0 && iCat < x.length ? unText(x[iCat]) : undefined
+      });
+    }
+    return out;
+  }
   async function doLoadAll(opts){
     const t0 = performance.now();
     const d = dir, gen0 = corrGen;
@@ -1080,36 +1108,32 @@ function AdminModule(){
       else if(name === ADMIN_FILE) adminEntry = entry;
     }
     // log rows
-    const seen = new Set(); const out = []; let seq = 0;
+    const sigParts = [], present = new Set();
     for(const [name, entry] of logFiles.sort((a,b)=> a[0].localeCompare(b[0]))){
+      let file;
+      try{ file = await entry.getFile(); }catch(e){ continue; }
+      const key = `${name}|${file.size}|${file.lastModified}`;
+      present.add(name); sigParts.push(key);
+      if((parsedLogs.get(name) || {}).key === key) continue;
       let rows;
-      try{ rows = parseCsv(await readText(entry)); }catch(e){ continue; }
-      if(!rows.length) continue;
-      const h = rows[0].map(x => x.trim());
-      const col = n => h.indexOf(n);
-      const iTs = col('Timestamp'), iAg = col('Agent ID'), iEv = col('Event'), iId = col('Ticket ID'), iCu = col('Customer'),
-            iCo = col('Complaint'), iEl = col('Elapsed'), iCat = col('Category');
-      const iRt = col(COMPETENCY_LABEL) >= 0 ? col(COMPETENCY_LABEL) : col('Technician Competency');
-      if(iTs < 0 || iEv < 0) continue;
-      for(let r = 1; r < rows.length; r++){
-        const x = rows[r];
-        if(x.length < 3 || !x[iTs]) continue;
-        const tsMs = Date.parse(x[iTs]); if(isNaN(tsMs)) continue;
-        const agent = unText(x[iAg] || ''), agentKey = normalizeAgentKey(agent);
-        const ev = {
-          seq: seq++, file: name, ts: x[iTs], tsMs, agent, agentKey, event: x[iEv] || '',
-          ticketId: (x[iId] || '').trim(), customer: unText(x[iCu] || ''), complaint: unText(x[iCo] || ''),
-          elapsed: x[iEl] || '', elapsedMs: parseDur(x[iEl] || ''),
-          competency: iRt >= 0 && iRt < x.length ? x[iRt] : undefined,     // undefined = column didn't exist yet
-          category: iCat >= 0 && iCat < x.length ? unText(x[iCat]) : undefined
-        };
-        const k = `${agentKey}|${ev.ts}|${ev.event}|${ev.ticketId}`;
-        if(seen.has(k)) continue;           // same row in two files (e.g. a downloaded browser copy)
-        seen.add(k); out.push(ev);
-      }
+      try{ rows = parseLogFile(name, await file.text()); }catch(e){ continue; }
+      parsedLogs.set(name, {key, rows});
     }
-    out.sort((a,b)=> a.tsMs - b.tsMs || a.seq - b.seq);
-    events = out;
+    for(const name of parsedLogs.keys()) if(!present.has(name)) parsedLogs.delete(name);
+    const sig = sigParts.join('\n');
+    if(sig !== logsSig){
+      const seen = new Set(); const out = []; let seq = 0;
+      for(const [name] of logFiles){
+        for(const ev of (parsedLogs.get(name) || {rows: []}).rows){
+          const k = `${ev.agentKey}|${ev.ts}|${ev.event}|${ev.ticketId}`;
+          if(seen.has(k)) continue;           // same row in two files (e.g. a downloaded browser copy)
+          seen.add(k); ev.seq = seq++; out.push(ev);
+        }
+      }
+      out.sort((a,b)=> a.tsMs - b.tsMs || a.seq - b.seq);
+      events = out;
+      logsSig = sig;
+    }
     // agents' account files
     states = {};
     for(const [name, entry] of stateFiles){
@@ -1174,7 +1198,6 @@ function AdminModule(){
     for(const t of map.values()){
       const evs = t.events;
       const last = (pred)=>{ for(let i = evs.length - 1; i >= 0; i--) if(pred(evs[i])) return evs[i]; return null; };
-      const rowNotAdmin = last(e => e.event !== 'admin_correction_applied') || evs[evs.length - 1];
       const latest = evs[evs.length - 1];
       const statusEv = last(e => STATUS_OF[e.event]);
       const L = {   // values as the agent's tracker currently has them
@@ -1225,8 +1248,15 @@ function AdminModule(){
     }
     for(const t of tickets){ const a = agentInfo.get(t.agentKey); if(a && !a.name) a.name = t.agentId; }
     agents = [...agentInfo.values()].map(a => Object.assign(a, {state: states[a.key] || null})).sort((x,y)=> (x.name || '').localeCompare(y.name || ''));
-    adminVersion++;
-    Portal.emit('admin-data');   // the Dashboard's admin-corrected metrics follow every change
+    // The Dashboard counts finished tickets (which change only with the logs or the corrections) and shows
+    // open tickets' state and labels; running times, which change on every load, don't matter to it.
+    const open = tickets.filter(t => t.display === 'running' || t.display === 'paused').map(t => `${t.key}|${t.display}|${t.cur.customerName}|${t.cur.complaint}`);
+    const sig = [logsSig, corrGen, corrections.updatedAt || '', tickets.length, open.join('\n')].join('#');
+    if(sig !== dataSig){
+      dataSig = sig;
+      adminVersion++;
+      Portal.emit('admin-data');   // the Dashboard's admin-corrected metrics follow every change
+    }
   }
   function ratingOf(v){ if(v === '' || v == null) return null; const n = Number(v); return [0,1,2,3,4,5].includes(n) ? n : null; }
   const FIELD_EVENTS = {customerName:['ticket_edited'], category:['ticket_edited'], complaint:['ticket_edited'], competency:['competency_rated','competency_cleared']};
@@ -1393,29 +1423,29 @@ function AdminModule(){
   // ---------- exports written into the folder ----------
   const TICKETS_HEADER = ['Agent ID','Ticket ID','Customer','Category','Complaint','Status','Started At','Finished At','Duration','Duration (minutes)', COMPETENCY_LABEL,'Edited by admin','Source'];
   function statusText(t){ return {running:'Running', paused:'Paused', finished:'Finished', added:'Finished (added by admin)', removed:'Removed by agent', deleted:'Deleted by admin'}[t.display] || t.display; }
-  function ticketRow(t){
-    const c = t.cur;
-    return [csvText(t.agentId), t.ticketId, csvText(c.customerName), csvText(c.category), csvText(c.complaint), statusText(t),
-      c.startedAt ? new Date(c.startedAt).toISOString() : '', c.finishedAt ? new Date(c.finishedAt).toISOString() : '',
-      fmtDur(c.totalMs), (c.totalMs / 60000).toFixed(1), c.competency ?? '', t.flags.edited ? 'Yes' : '', t.flags.added ? 'Added by admin' : 'Tracker'];
-  }
-  function ticketsCsv(list){ return BOM + csvLine(TICKETS_HEADER) + list.map(t => csvLine(ticketRow(t))).join(''); }
-  // The corrected tickets as plain records (the same columns as ticket-admin-tickets.csv, without the
-  // spreadsheet formula guard) — what the Dashboard counts when its metrics come from admin-corrected tickets.
-  function ticketRecord(t){
-    const c = t.cur;
-    // 'added' is in the Source column. A ticket the agent removed that the admin chose to include in reports counts
-    // like a finished one (as it does in the admin totals), dated when it finished — or when the agent removed it.
-    const included = t.display === 'removed' && counted(t);
+  // A ticket's columns, for the CSV files (forCsv: text guarded against spreadsheet formulas) or as the
+  // Dashboard's records. In records, 'added' is in the Source column, and a ticket the agent removed that the
+  // admin chose to include in reports counts like a finished one (as it does in the admin totals), dated when
+  // it finished — or when the agent removed it.
+  function ticketRow(t, forCsv){
+    const c = t.cur, txt = forCsv ? csvText : v => v || '';
+    const included = !forCsv && t.display === 'removed' && counted(t);
     const fin = c.finishedAt || (included ? (t.L.lastActivity || c.startedAt) : 0);
-    return [t.agentId || '', t.ticketId, c.customerName || '', c.category || '', c.complaint || '', (t.display === 'added' || included) ? 'Finished' : statusText(t),
+    return [txt(t.agentId), t.ticketId, txt(c.customerName), txt(c.category), txt(c.complaint),
+      !forCsv && (t.display === 'added' || included) ? 'Finished' : statusText(t),
       c.startedAt ? new Date(c.startedAt).toISOString() : '', fin ? new Date(fin).toISOString() : '',
       fmtDur(c.totalMs), (c.totalMs / 60000).toFixed(1), c.competency ?? '', t.flags.edited ? 'Yes' : '', t.flags.added ? 'Added by admin' : 'Tracker'];
   }
+  function ticketsCsv(list){ return BOM + csvLine(TICKETS_HEADER) + list.map(t => csvLine(ticketRow(t, true))).join(''); }
+  let recordsCache = {version: -1, rows: []};
   function correctedRecords(){
     if(!dir || !adminReady) return [];
+    if(recordsCache.version !== adminVersion) recordsCache = {version: adminVersion, rows: buildRecords()};
+    return recordsCache.rows;
+  }
+  function buildRecords(){
     return sortedForExport(tickets.filter(counted)).map(t => {
-      const v = ticketRecord(t), o = {};
+      const v = ticketRow(t, false), o = {};
       TICKETS_HEADER.forEach((h, i) => { o[h] = String(v[i] ?? ''); });
       return o;
     });
@@ -1987,13 +2017,13 @@ function AdminModule(){
   function onFolder(st){
     if(st.access === 'readwrite' && st.handle){
       startError('');
-      if(dir !== st.handle){ dir = st.handle; lastWritten = {}; adminReady = false; }
+      if(dir !== st.handle){ dir = st.handle; lastWritten = {}; adminReady = false; parsedLogs.clear(); logsSig = ''; }
       $('admin-connect').hidden = true; $('app').hidden = false;
       loadAll().catch(loadFailed);
       return;
     }
     // no edit access: the admin views can't work, so drop what they showed
-    dir = null; adminReady = false;
+    dir = null; adminReady = false; dataSig = '';
     events = []; states = {}; corrections = emptyCorrections(); tickets = []; agents = [];
     clearTimeout(exportTimer);
     for(const d of ['editor', 'pin-dialog']) if($(d).open) $(d).close();
@@ -2041,7 +2071,7 @@ function AdminModule(){
   $('dl-filtered').addEventListener('click', ()=> download(`ticket-admin-filtered-${localDate(Date.now())}.csv`, ticketsCsv(filtered())));
   $('dl-tickets').addEventListener('click', ()=> download(`ticket-admin-tickets-${localDate(Date.now())}.csv`, ticketsCsv(sortedForExport(tickets.filter(counted)))));
   $('dl-log').addEventListener('click', ()=> download(`ticket-admin-work-log-${localDate(Date.now())}.csv`, workLogCsv()));
-  window.addEventListener('focus', ()=>{ if(dir && Date.now() - loadedAt > 60000 && !$('editor').open && !$('pin-dialog').open) refresh(); });
+  window.addEventListener('focus', ()=>{ if(dir && Date.now() - loadedAt > 60000 && !$('editor').open && !$('pin-dialog').open) loadAll().catch(loadFailed); });
   Portal.on('folder', onFolder);
   Portal.on('folder-error', msg => { if(!$('admin-connect').hidden) startError(msg); });
 
@@ -2405,12 +2435,7 @@ function adminSource(){
   const recs = Portal.admin.records();
   return { files: [{ name: 'Admin-corrected tickets', count: recs.length, source: 'admin' }], rows: recs };
 }
-function hashText(s){ // FNV-1a, enough to notice that something changed
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++){ h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
-  return (h >>> 0).toString(36) + ':' + s.length;
-}
-const adminSigOf = src => 'admin:' + hashText(JSON.stringify(src.rows));
+const adminSigOf = () => 'admin:' + Portal.admin.version();   // bumped whenever the corrected tickets change
 function renderSourceNote(){
   const el = $('metricsSourceNote');
   if (!el) return;
@@ -2535,7 +2560,7 @@ async function doScan(){
     const sig = opened.map(o => `${o.path}|${o.file.size}|${o.file.lastModified}`).sort().join('\n') + '#' + diag.unreadableFiles.join('|') + '#' + (corrected ? 'corrected' : 'raw')
       + '#' + diag.adminExports.join('|') + '#' + diag.viaAdmin.join('|');   // skipped files count as a change too, so the notes below stay right
     const adminSrc = corrected ? adminSource() : emptySource();
-    const adminSig = corrected ? adminSigOf(adminSrc) : 'raw';
+    const adminSig = corrected ? adminSigOf() : 'raw';
     const filesSame = sig === lastFolderSig && handle === syncFolderHandle;
     if (filesSame && adminSig === lastAdminSig){
       lastScanAt = Date.now();
@@ -2599,8 +2624,9 @@ function onAdminData(){
     return;
   }
   if (!corrected) return;
-  const src = adminSource(), s = adminSigOf(src);
+  const s = adminSigOf();
   if (s === lastAdminSig) return;
+  const src = adminSource();
   sources.admin = src; lastAdminSig = s;
   rebuild();
 }
@@ -3422,6 +3448,7 @@ function assignTicketKeys(raw){
     groups.get(base).push({ r, order, ms: rc.date ? parseDate(val(r, rc.date)) : null, ev: String(r[rc.status]).trim().toLowerCase() });
   });
   const starts = new Map(); // agent||number → start times of each real ticket
+  const logRows = new Set();
   for (const [base, evs] of groups){
     evs.sort((a, b) => (a.ms !== null && b.ms !== null && a.ms !== b.ms) ? a.ms - b.ms : a.order - b.order);
     let cur = null;
@@ -3432,6 +3459,7 @@ function assignTicketKeys(raw){
         list.push(cur.start);
       }
       ticketKeyMemo.set(g.r, base + '#' + cur.start);
+      logRows.add(g.r);
       if (g.ev === 'ticket_finished' || isDeletion(g.ev)) cur.closed = true;
     }
     starts.set(base, list);
@@ -3439,7 +3467,7 @@ function assignTicketKeys(raw){
   // export rows: attach to the logged ticket that started at (about) the same moment
   raw.forEach(r => {
     const base = baseTicketKey(r);
-    if (!base || ticketKeyMemo.has(r)) return;
+    if (!base || logRows.has(r)) return;
     const rc = rowCols(r);
     const sm = rc.started ? parseDate(val(r, rc.started)) : null;
     if (sm === null){ ticketKeyMemo.set(r, base); return; }
@@ -4037,7 +4065,7 @@ function renderLog(){
   $('downloadLogBtn').disabled = $('clearLogBtn').disabled = !log.length;
   if (!log.length){
     wrap.innerHTML = `<p class="empty">No snapshots logged yet. Load data, then click \u201c${esc(L.logSnapshot)}\u201d or turn on automatic snapshots below.</p>`;
-    renderTrend(log);
+    renderTrend();
     return;
   }
   let html = `<div class="tableWrap"><table><thead><tr><th>${esc(L.colLoggedAt)}</th><th>${esc(L.colType)}</th><th>${esc(L.colTickets)}</th><th>${esc(L.colCustomers)}</th><th>${esc(L.colAgents)}</th><th>${esc(L.colHours)}</th><th><span class="sr-only">Delete</span></th></tr></thead><tbody>`;
@@ -4050,7 +4078,7 @@ function renderLog(){
   html += '</tbody></table></div>';
 
   wrap.innerHTML = html;
-  renderTrend(log);
+  renderTrend();
 }
 
 // Metrics over time: from the ticket data (daily / weekly / monthly / cumulative) or from logged snapshots
@@ -4298,7 +4326,7 @@ async function checkAutoSnapshotInner(){
   try {
     // pull the latest files first so the snapshot reflects what's on disk right now
     if (syncFolderHandle) await scanFolder();
-    if (!rows.length){ updateAutoStatus(); return; } // retried on the next check, or as soon as data loads
+    if (!rows.length) return; // retried on the next check, or as soon as data loads
     const latest = getAuto();
     if (!latest.enabled || latest.lastDate === dateKey(now)) return; // changed while scanning
     const log = loadLog();
