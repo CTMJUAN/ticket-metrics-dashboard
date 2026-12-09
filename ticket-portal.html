@@ -7,7 +7,7 @@
      files in the folder you choose. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<!-- Ticket Portal 1.1 — one page for the ticket logs: the Ticket Metrics Dashboard (v3.6) and the
+<!-- Ticket Portal 1.3 — one page for the ticket logs: the Ticket Metrics Dashboard (v3.6) and the
      Ticket Tracker Admin (v1.0), sharing one folder connection, one theme and one set of tabs.
      Wording: search for EDIT LABELS HERE in the script below. -->
 <title>Ticket Portal</title>
@@ -271,6 +271,10 @@ body.noScroll{overflow:hidden;}
 .adm .tag.removed, .adm .tag.deleted{background:var(--line); color:var(--sub);}
 .adm .tag.added{background:transparent; color:var(--accent); border:1px solid var(--accent);}
 .adm .tag.edited{background:transparent; color:var(--warn); border:1px solid var(--warn); margin-left:4px;}
+.adm .tag.note{background:transparent; color:var(--sub); border:1px solid var(--line); margin-left:4px; font-weight:500;}
+.adm .btn-stop{background:transparent; color:var(--danger); border:1px solid var(--danger); padding:1px 8px; font-size:0.72rem; margin-left:6px; border-radius:20px;}
+.adm .stop-box{border:1px solid var(--line); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:8px;}
+.adm .stop-box .stop-row{display:flex; flex-wrap:wrap; align-items:end; gap:8px;}
 .adm tr.struck td{color:var(--sub); text-decoration:line-through;}
 .adm tr.struck td:first-child, .adm tr.struck td.keep{text-decoration:none;}
 .adm .pager{display:flex; justify-content:center; align-items:center; gap:10px; margin:12px 0; font-size:0.84rem; color:var(--sub);}
@@ -958,6 +962,9 @@ function AdminModule(){
   const NAME_KEY = 'ticket-admin:name';
   const BOM = '﻿';
   const PAGE = 100;
+  // A running ticket's tracker saves its account file every minute or two (and OneDrive can take a few
+  // more to sync it); after this long with no save, the tracker is taken to be closed or asleep.
+  const TRACKER_QUIET_MS = 10 * 60 * 1000;
   const PIN_ITERATIONS = 200000;
 
   // ---------- small helpers ----------
@@ -1049,7 +1056,7 @@ function AdminModule(){
   function emptyCorrections(){ return {about:'Ticket tracker admin corrections. Agents’ own log files are never changed; these edits are applied on top. Written by ticket-admin.html.', format:1, tickets:{}, added:{}, audit:[]}; }
 
   // ---------- reading the folder ----------
-  const STATUS_OF = {ticket_created:'running', ticket_started:'running', ticket_resumed:'running', ticket_paused:'paused', ticket_auto_paused:'paused', ticket_finished:'finished', ticket_deleted:'removed', ticket_removed_by_admin:'deleted'};
+  const STATUS_OF = {ticket_created:'running', ticket_started:'running', ticket_resumed:'running', ticket_paused:'paused', ticket_auto_paused:'paused', ticket_stopped_by_admin:'paused', ticket_finished:'finished', ticket_deleted:'removed', ticket_removed_by_admin:'deleted'};
   async function readText(entry){ return await (await entry.getFile()).text(); }
   // one load at a time: the Dashboard's background refreshes and the admin's own share it
   let loadingP = null, loadingDir = null, corrGen = 0;
@@ -1156,7 +1163,10 @@ function AdminModule(){
         if(!lt || lt.id == null) continue;
         const key = k + '|' + String(lt.id);
         if(!map.has(key)) map.set(key, {key, agentKey: k, agentId: st.data.account.agentId, ticketId: String(lt.id), events: []});
-        map.get(key).live = lt;
+        const m = map.get(key);
+        m.live = lt;
+        m.liveSeen = Number(st.data.lastSeenAt) || 0;
+        m.canStop = Array.isArray(st.data.features) && st.data.features.includes('admin-stop');
       }
     }
     const now = Date.now();
@@ -1180,7 +1190,15 @@ function AdminModule(){
       if(t.live){   // the agent's account file is the live view of open tickets
         const lt = t.live;
         if(['running','paused','finished','notstarted'].includes(lt.status)) L.status = lt.status === 'notstarted' ? 'paused' : lt.status;
-        L.totalMs = (Number(lt.accumulatedMs) || 0) + (lt.status === 'running' && lt.lastResumeAt ? Math.max(0, now - lt.lastResumeAt) : 0);
+        t.closedAt = 0;
+        if(lt.status === 'running' && lt.lastResumeAt && t.liveSeen && now - t.liveSeen > TRACKER_QUIET_MS){
+          // The tracker saves this file every minute or two while a ticket runs. It has stopped, so the
+          // tracker was closed (or the computer went to sleep): the tracker pauses the ticket at that
+          // moment when it's next opened, so the time stops there here too instead of climbing.
+          t.closedAt = Math.max(t.liveSeen, lt.lastResumeAt);
+          L.status = 'paused';
+        }
+        L.totalMs = trackerMs(t, now, null);
         if(typeof lt.customerName === 'string') L.customerName = lt.customerName;
         if(typeof lt.complaint === 'string') L.complaint = lt.complaint;
         if(typeof lt.category === 'string') L.category = lt.category;
@@ -1229,6 +1247,12 @@ function AdminModule(){
         if(later.length && agentVal !== want){ t.flags.overridden.push(k); continue; }
         t.cur[k] = want;
       }
+      const stop = pendingStop(t);
+      if(stop != null){
+        // Stopped by the admin; until the agent's tracker carries it out, show it as the tracker will have it.
+        t.cur.status = 'paused';
+        t.cur.totalMs = trackerMs(t, now, stop);
+      }
       const tAt = Date.parse(c.timeEditedAt);
       if((Number.isFinite(c.deltaMs) || Number.isFinite(c.totalMs)) && !isNaN(tAt)){
         t.timeApplied = (t.live && t.live.adminTimeVersion && Date.parse(t.live.adminTimeVersion) >= tAt) ||
@@ -1236,11 +1260,11 @@ function AdminModule(){
         if(!t.timeApplied){
           if(hasDelta(c)){
             // The agent's tracker (v4.12+) adds the difference to whatever it has by then.
-            t.cur.totalMs = Math.max(0, L.totalMs + c.deltaMs);
+            t.cur.totalMs = Math.max(0, t.cur.totalMs + c.deltaMs);
           }else{
             // Saved by an older admin page: the total as of that save.
             const lt = t.live;
-            const since = lt && lt.status === 'running' ? Math.max(0, now - Math.max(tAt, lt.lastResumeAt || 0)) : 0;
+            const since = lt && lt.status === 'running' ? Math.max(0, (t.closedAt || now) - Math.max(tAt, lt.lastResumeAt || 0)) : 0;
             t.cur.totalMs = c.totalMs + since;
           }
         }
@@ -1250,7 +1274,50 @@ function AdminModule(){
       const o = c.original || {};
       t.flags.edited = adminFields(t).some(k => k === 'totalMs' && hasDelta(c) && Number.isFinite(c.adjustMs) ? !same(k, c.adjustMs, 0) : (k in o && !same(k, o[k], t.cur[k])));
     }
+    t.flags.stopped = stoppedAt(t);
     t.display = t.flags.deleted ? 'deleted' : L.status === 'removed' ? 'removed' : t.cur.status;
+  }
+  // ---------- tickets left running: the tracker closed, and the admin's Stop timer ----------
+  // The agent's tracker total at `now`, frozen where the tracker closed, and cut at `stop` (an admin
+  // stop the tracker hasn't carried out yet) the way tracker 4.13 does it.
+  function trackerMs(t, now, stop){
+    const lt = t.live;
+    if(!lt) return t.L.totalMs;
+    const acc = Number(lt.accumulatedMs) || 0;
+    if(lt.status === 'running' && lt.lastResumeAt){
+      let end = now;
+      if(t.closedAt) end = Math.min(end, t.closedAt);
+      if(stop != null) end = Math.min(end, stop);
+      return acc + Math.max(0, end - lt.lastResumeAt);
+    }
+    if(stop != null && stopsLastRun(lt, stop)) return Math.max(0, acc - (lt.lastRunEnd - stop));
+    return acc;
+  }
+  // a paused ticket whose last run (tracker 4.13+ notes it) was going at `at`
+  function stopsLastRun(lt, at){ return lt.status === 'paused' && lt.lastRunStart > 0 && lt.lastRunEnd > 0 && at > lt.lastRunStart && at < lt.lastRunEnd; }
+  // The time the admin stopped this ticket at, while the agent's tracker hasn't carried it out yet; else null.
+  function pendingStop(t){
+    const c = t.corr, lt = t.live;
+    if(!c || !lt || typeof c.stopAt !== 'string' || typeof c.stopEditedAt !== 'string') return null;
+    const S = Date.parse(c.stopAt), sAt = Date.parse(c.stopEditedAt);
+    if(isNaN(S) || isNaN(sAt)) return null;
+    if(lt.adminStopVersion && Date.parse(lt.adminStopVersion) >= sAt) return null;   // carried out (or passed over)
+    if(lt.status === 'running') return lt.lastResumeAt && lt.lastResumeAt < S ? S : null;   // restarted since: the agent's newer run stays
+    return stopsLastRun(lt, S) ? S : null;
+  }
+  function stoppedAt(t){
+    const p = pendingStop(t); if(p != null) return p;
+    const lt = t.live;
+    return lt && lt.status === 'paused' && lt.adminStoppedAt ? (Date.parse(lt.adminStoppedAt) || null) : null;
+  }
+  // When a Stop timer can cut this ticket: [from, to], or null. `to` is when the tracker closed for a
+  // ticket left running there, and the end of the last run for a ticket the tracker has paused.
+  function stopRange(t, now){
+    const lt = t.live;
+    if(!lt || !t.canStop || !counted(t) || t.flags.added) return null;
+    if(lt.status === 'running' && lt.lastResumeAt) return [lt.lastResumeAt, t.closedAt || now];
+    if(lt.status === 'paused' && lt.lastRunStart > 0 && lt.lastRunEnd > 0) return [lt.lastRunStart, lt.lastRunEnd];
+    return null;
   }
   // Fields this admin edit actually changed (and the agent hasn't since changed themselves).
   function adminFields(t){
@@ -1265,9 +1332,7 @@ function AdminModule(){
   function hasDelta(c){ return !!c && Number.isFinite(c.deltaMs) && typeof c.deltaAt === 'string' && c.deltaAt === c.timeEditedAt; }
   // The agent's own tracker total right now, including any admin change it has already applied.
   function agentNowMs(t){
-    const lt = t.live;
-    if(lt && lt.status === 'running' && lt.lastResumeAt) return (Number(lt.accumulatedMs) || 0) + Math.max(0, Date.now() - lt.lastResumeAt);
-    return t.L.totalMs;
+    return t.live ? trackerMs(t, Date.now(), pendingStop(t)) : t.L.totalMs;
   }
   // How much of the admin's time changes the agent's tracker already carries.
   function appliedAdjustMs(t){
@@ -1488,6 +1553,12 @@ function AdminModule(){
       const c = t.cur;
       const statusCell = el('td', {class:'nowrap keep'}, el('span', {class: 'tag ' + t.display}, statusText(t).replace(' (added by admin)', '')));
       if(t.flags.edited) statusCell.append(el('span', {class:'tag edited', title:'Edited by admin'}, 'edited'));
+      if(t.flags.stopped) statusCell.append(el('span', {class:'tag note', title: `Timer stopped by admin at ${fmtWhen(t.flags.stopped)}${pendingStop(t) != null ? ' (the agent’s tracker carries it out next time it’s open)' : ''}`}, 'stopped'));
+      else if(t.closedAt && t.display === 'paused') statusCell.append(el('span', {class:'tag note', title: `Left running when the agent’s tracker closed (or the computer slept) at ${fmtWhen(t.closedAt)}. The time stops there; the tracker pauses it when it’s next opened.`}, 'tracker closed'));
+      if(t.display === 'running' && stopRange(t, Date.now())){
+        statusCell.append(el('button', {class:'btn-stop', type:'button', title:'Stop this timer now (it can be resumed by the agent)',
+          onclick: e => { e.stopPropagation(); quickStop(t); }, onkeydown: e => e.stopPropagation()}, 'Stop'));
+      }
       const tr = el('tr', {class: 'clickable' + (counted(t) ? '' : ' struck'), tabindex:'0', onclick: ()=> openEditor(t.key), onkeydown: e => { if(e.key === 'Enter') openEditor(t.key); }},
         el('td', {class:'nowrap'}, t.agentId || ''), el('td', {class:'num'}, t.ticketId),
         el('td', {class:'clip', title: c.customerName || ''}, c.customerName || ''), el('td', {class:'clip'}, c.category || ''),
@@ -1563,7 +1634,7 @@ function AdminModule(){
   const FIELD_LABEL = {customerName:'Customer', category:'Category', complaint:'Complaint', competency:'Rating', totalMs:'Time'};
   function fmtVal(k, v){ return k === 'totalMs' ? fmtDur(v) : (v == null || v === '' ? '(blank)' : String(v)); }
   function historyItem(a){
-    const what = {edit:'Edited', delete:'Deleted', restore:'Restored', add:'Added', pin_reset:'Reset PIN for', revert:'Reverted', include:'Included'}[a.action] || a.action;
+    const what = {edit:'Edited', delete:'Deleted', restore:'Restored', add:'Added', pin_reset:'Reset PIN for', revert:'Reverted', include:'Included', stop:'Stopped the timer on'}[a.action] || a.action;
     const item = el('div', {class:'history-item'},
       el('div', {class:'when'}, `${fmtWhen(Date.parse(a.at))} · ${a.by || 'Admin'}`),
       el('div', null, `${what} ${a.ticketId ? 'ticket ' + a.ticketId + ' · ' : ''}${a.agentId || ''}`));
@@ -1607,6 +1678,7 @@ function AdminModule(){
       el('h2', null, `${t.flags.added ? 'Added ticket' : 'Ticket'} ${t.ticketId} · ${t.agentId}`),
       el('div', {class:'hint'}, `${statusText(t)} · started ${fmtWhen(c.startedAt) || '–'}${c.finishedAt ? ' · finished ' + fmtWhen(c.finishedAt) : ''}` +
         (live ? '. This ticket is open in the agent’s tracker; your changes reach it within about a minute while it’s open (tracker v4.10 or later).' : '')),
+      stopBox(t),
       el('div', {class:'grid2'},
         el('label', {class:'field'}, 'Customer', el('input', {id:'e-customer', type:'text', value: c.customerName || ''}), origNote('customerName')),
         el('label', {class:'field'}, 'Category', el('input', {id:'e-category', type:'text', value: c.category || ''}), origNote('category'))),
@@ -1630,6 +1702,70 @@ function AdminModule(){
       ticketDetails(t)].filter(Boolean));
     $('editor').showModal();
     setTimeout(()=> $('e-customer').focus(), 0);
+  }
+  // ---------- Stop timer: for a ticket an agent left running ----------
+  function toLocalInput(ms){ const d = new Date(ms), p = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`; }
+  function stopBox(t){
+    const lt = t.live;
+    const openInTracker = lt && ['running','paused'].includes(lt.status) && counted(t) && !t.flags.added;
+    if(!openInTracker) return null;
+    const now = Date.now();
+    const range = stopRange(t, now);
+    const stopped = t.flags.stopped;
+    if(!range){
+      if(lt.status !== 'running' || stopped) return stopped ? el('div', {class:'hint'}, `Timer stopped by admin at ${fmtWhen(stopped)}.`) : null;
+      return el('div', {class:'stop-box'}, el('div', {class:'hint'}, `This ticket’s timer is running, but ${t.agentId}’s tracker is older than version 4.13, which is needed to stop it from here. Ask them to update, or correct the time below.`));
+    }
+    const [from, to] = range;
+    const err = el('div', {class:'err', hidden:true});
+    const input = el('input', {id:'s-at', type:'datetime-local', value: toLocalInput(to), min: toLocalInput(from + 60000), max: toLocalInput(to)});
+    const set = ms => { input.value = toLocalInput(ms); };
+    const lastLog = t.events.filter(e => e.tsMs > from && e.tsMs < to && !/^ticket_(resumed|started|created)$/.test(e.event)).map(e => e.tsMs).pop();
+    const running = lt.status === 'running';
+    const what = running
+      ? (t.closedAt ? `The timer was left running when ${t.agentId}’s tracker closed (or the computer slept) at ${fmtWhen(t.closedAt)}; the time already stops there. To stop it earlier, choose when the work ended.`
+                    : `The timer has been running since ${fmtWhen(from)}. Stop it to pause the ticket at the time the work ended; the agent can resume it.`)
+      : `The tracker paused this ticket at ${fmtWhen(to)} (last run started ${fmtWhen(from)}). If the work ended earlier, stop the timer at that time.`;
+    return el('div', {class:'stop-box'},
+      el('div', null, el('strong', null, 'Stop timer'), stopped ? el('span', {class:'muted'}, ` · stopped by admin at ${fmtWhen(stopped)}`) : null),
+      el('div', {class:'hint'}, what),
+      el('div', {class:'stop-row'},
+        el('label', {class:'field'}, 'Stop at', input),
+        el('button', {class:'btn-ghost', type:'button', onclick: ()=> set(to)}, running && !t.closedAt ? 'Now' : 'When the tracker paused'),
+        lastLog ? el('button', {class:'btn-ghost', type:'button', title: 'The last thing the agent logged on this ticket during this run', onclick: ()=> set(lastLog)}, `Last activity (${fmtWhen(lastLog)})`) : null,
+        el('button', {class:'btn-danger', type:'button', onclick: ()=> stopTimer(t, Date.parse(input.value), err)}, 'Stop timer')),
+      err);
+  }
+  async function stopTimer(t, at, err){
+    if(err) err.hidden = true;
+    const fail = msg => { if(err){ err.textContent = msg; err.hidden = false; } else showBanner(msg, true); };
+    const now = Date.now();
+    const range = stopRange(t, now);
+    if(!range) return fail('This ticket can’t be stopped from here any more. Click Refresh to see its latest state.');
+    if(isNaN(at)) return fail('Choose when to stop the timer.');
+    // a stop at (or after) the run's end, e.g. "now" for a running timer, stops it right where it is
+    at = Math.min(at, range[1]);
+    if(at <= range[0]) return fail(`The timer was started at ${fmtWhen(range[0])}; choose a later time.`);
+    if(!range[1] || (t.live.status === 'paused' && at >= range[1])) return fail('That’s when the tracker paused it already; choose an earlier time.');
+    const before = t.cur.totalMs;
+    const after = Math.max(0, before - (trackerMs(t, now, pendingStop(t)) - trackerMs(t, now, at)));
+    const iso = new Date().toISOString();
+    const snapshot = Object.assign({}, t.L);
+    try{
+      await saveCorrections(d => {
+        const e = d.tickets[t.key] || {agentId: t.agentId, ticketId: t.ticketId, fields: {}};
+        if(!e.original) e.original = {customerName: snapshot.customerName, category: snapshot.category, complaint: snapshot.complaint, competency: snapshot.competency, totalMs: snapshot.totalMs};
+        e.stopAt = new Date(at).toISOString(); e.stopEditedAt = iso;
+        e.editedAt = iso; e.editedBy = adminName();   // a new edit, so the agent's tracker picks it up
+        d.tickets[t.key] = e;
+      }, [audit('stop', t, same('totalMs', before, after) ? null : {totalMs: [before, after]}, `Timer stopped at ${fmtWhen(at)}. The agent’s tracker pauses the ticket there next time it’s open (tracker 4.13 or later).`)]);
+      if($('editor').open) $('editor').close();
+    }catch(e){ fail(e.message || String(e)); }
+  }
+  function quickStop(t){
+    const now = Date.now();
+    if(!window.confirm(`Stop the timer on ticket ${t.ticketId} (${t.agentId}) now?\n\nIt has been running since ${fmtWhen(t.live.lastResumeAt)}. The ticket is paused at ${fmtWhen(now)} and the agent can resume it. To stop it at an earlier time, open the ticket instead.`)) return;
+    stopTimer(t, now, null);
   }
   function ticketDetails(t){
     const audit = corrections.audit.filter(a => a.agentId && normalizeAgentKey(a.agentId) === t.agentKey && String(a.ticketId) === String(t.ticketId)).reverse();
@@ -3328,8 +3464,9 @@ const EXPORT_STATE = memo(v => {
   return null;
 });
 // the tracker logs a new ticket as ticket_created and starts its timer at once, so a created ticket is running
-// tracker 4.9+ logs ticket_auto_paused when it's closed with a ticket still running
-const EVENT_STATE = { ticket_created: 'running', ticket_started: 'running', ticket_resumed: 'running', ticket_paused: 'paused', ticket_auto_paused: 'paused',
+// tracker 4.9+ logs ticket_auto_paused when it's closed with a ticket still running (4.13+: or the computer slept)
+// tracker 4.13+ logs ticket_stopped_by_admin when it carries out an admin's Stop timer
+const EVENT_STATE = { ticket_created: 'running', ticket_started: 'running', ticket_resumed: 'running', ticket_paused: 'paused', ticket_auto_paused: 'paused', ticket_stopped_by_admin: 'paused',
                       ticket_finished: 'finished', ticket_deleted: 'deleted', ticket_removed_by_admin: 'deleted' };
 function collectInProgress(raw){
   const t = new Map(); // real-ticket key → ticket
