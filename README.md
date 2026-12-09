@@ -8,6 +8,15 @@ A single-file HTML dashboard for ticket export CSVs. Open `ticket-dashboard.html
 - Metrics log with manual and scheduled automatic snapshots, exportable as CSV and importable from other browsers/computers; graph with selectable lines
 - Light and dark themes
 
+## Ticket Portal (dashboard + admin in one page)
+`ticket-portal.html` combines this dashboard (v3.7) with the Ticket Tracker admin page (`ticket-admin.html` from Ticket-Time-Tracker, with tracker v4.12's time corrections) — every feature of both, in one file with one set of tabs: **Dashboard · Admin: Tickets · Summary · Agents · Change history**.
+- Portal 1.3: **Stop timer** for tickets left running — a Stop button on running rows (stops now) and a Stop timer box in the ticket editor (stop at a chosen time, e.g. the agent's last activity), carried out by the agent's tracker (needs tracker 4.13, which also auto-pauses when the computer sleeps); a running ticket whose tracker has saved nothing for 10 minutes (closed or asleep) shows as paused with its time frozen there, marked *tracker closed*, instead of climbing until the agent comes back
+- Portal 1.2: admin time edits are saved as a difference, so time agents work before their tracker picks an edit up still counts (agents need tracker 4.12; older portals and admin pages should be replaced, since their time edits can be misread by tracker 4.11); the dashboard reads tracker 4.9/4.10 events (auto-paused, removed by admin, admin corrections) when it reads the work logs directly
+- One shared-folder connection for both (allow editing when the browser asks, so admin corrections can be saved); the folder each separate page remembered is picked up automatically, as are the metrics log, complaint groups, snapshot schedule, theme and admin name
+- Dashboard metrics use the admin-corrected tickets by default (edits, deletions, restored and added tickets count straight away); switch in Settings → *Dashboard Metrics From* → *Raw files, as they are*
+- The admin's own export files (`ticket-admin-*.csv`) are skipped by the dashboard so no ticket is counted twice
+- Wording for both views is in the same **EDIT LABELS HERE** list
+
 ## Changing labels
 Open `ticket-dashboard.html` in a text editor and search for **EDIT LABELS HERE** (near the top of the script). Every heading, card label, column header, chart title and button label is listed there; change only the text inside the quotes, save, and reload the page.
 
